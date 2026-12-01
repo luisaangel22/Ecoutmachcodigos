@@ -1,0 +1,783 @@
+
+============================================================
+ARCHIVO: src/main/java/com/ecobin/smartbin/SmartBinApplication.java
+============================================================
+
+package com.ecobin.smartbin;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
+
+import com.ecobin.smartbin.model.SmartBinProperties;
+
+@SpringBootApplication
+@EnableConfigurationProperties(SmartBinProperties.class)
+public class SmartBinApplication {
+
+    public static void main(String[] args) {
+        SpringApplication.run(SmartBinApplication.class, args);
+    }
+}
+
+============================================================
+ARCHIVO: src/main/java/com/ecobin/smartbin/controller/ApiExceptionHandler.java
+============================================================
+
+package com.ecobin.smartbin.controller;
+
+import java.time.Instant;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+
+import jakarta.validation.ConstraintViolationException;
+
+@RestControllerAdvice
+public class ApiExceptionHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(ApiExceptionHandler.class);
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ResponseEntity<Map<String, Object>> handleValidation(MethodArgumentNotValidException ex) {
+        Map<String, String> details = new LinkedHashMap<>();
+        ex.getBindingResult().getFieldErrors()
+                .forEach(error -> details.putIfAbsent(error.getField(), error.getDefaultMessage()));
+        return body(HttpStatus.BAD_REQUEST, "Telemetría inválida: revisa los campos indicados.", details);
+    }
+
+    @ExceptionHandler(ConstraintViolationException.class)
+    public ResponseEntity<Map<String, Object>> handleConstraint(ConstraintViolationException ex) {
+        Map<String, String> details = new LinkedHashMap<>();
+        ex.getConstraintViolations().forEach(v ->
+                details.put(v.getPropertyPath().toString(), v.getMessage()));
+        return body(HttpStatus.BAD_REQUEST, "Parámetros fuera de rango.", details);
+    }
+
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public ResponseEntity<Map<String, Object>> handleUnreadable(HttpMessageNotReadableException ex) {
+        log.debug("JSON inválido: {}", ex.getMostSpecificCause().getMessage());
+        return body(HttpStatus.BAD_REQUEST,
+                "JSON inválido. Revisa tipos y valores (por ejemplo, source debe ser DEVICE o SIMULATOR).",
+                Map.of());
+    }
+
+    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
+    public ResponseEntity<Map<String, Object>> handleTypeMismatch(MethodArgumentTypeMismatchException ex) {
+        return body(HttpStatus.BAD_REQUEST, "El parámetro '" + ex.getName() + "' tiene un tipo inválido.", Map.of());
+    }
+
+    private ResponseEntity<Map<String, Object>> body(HttpStatus status, String message, Map<String, String> details) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("timestamp", Instant.now().toString());
+        payload.put("status", status.value());
+        payload.put("error", status.getReasonPhrase());
+        payload.put("message", message);
+        if (!details.isEmpty()) {
+            payload.put("details", details);
+        }
+        return ResponseEntity.status(status).body(payload);
+    }
+}
+
+============================================================
+ARCHIVO: src/main/java/com/ecobin/smartbin/controller/SmartBinController.java
+============================================================
+
+package com.ecobin.smartbin.controller;
+
+import java.util.List;
+
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
+import org.springframework.validation.annotation.Validated;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+
+import com.ecobin.smartbin.model.SmartBinConfig;
+import com.ecobin.smartbin.model.SmartBinProperties;
+import com.ecobin.smartbin.model.SmartBinSnapshot;
+import com.ecobin.smartbin.model.TelemetryRequest;
+import com.ecobin.smartbin.service.TelemetryService;
+
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+
+@RestController
+@RequestMapping("/api/smart-bin")
+@Validated
+public class SmartBinController {
+
+    private final TelemetryService telemetryService;
+    private final SmartBinProperties properties;
+
+    public SmartBinController(TelemetryService telemetryService, SmartBinProperties properties) {
+        this.telemetryService = telemetryService;
+        this.properties = properties;
+    }
+
+    /** Endpoint que consume el ESP32 (o el simulador web). */
+    @PostMapping("/telemetry")
+    public ResponseEntity<SmartBinSnapshot> receiveTelemetry(@Valid @RequestBody TelemetryRequest request) {
+        return ResponseEntity.accepted().body(telemetryService.ingest(request));
+    }
+
+    @GetMapping("/latest")
+    public ResponseEntity<SmartBinSnapshot> latest() {
+        SmartBinSnapshot snapshot = telemetryService.latest();
+        return snapshot == null ? ResponseEntity.noContent().build() : ResponseEntity.ok(snapshot);
+    }
+
+    @GetMapping("/history")
+    public List<SmartBinSnapshot> history(
+            @RequestParam(defaultValue = "60") @Min(1) @Max(500) int limit) {
+        return telemetryService.history(limit);
+    }
+
+    /** Canal en tiempo real (Server-Sent Events) que consume la web. */
+    @GetMapping(value = "/events", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public ResponseEntity<SseEmitter> events() {
+        return ResponseEntity.ok()
+                .header(HttpHeaders.CACHE_CONTROL, "no-cache, no-transform")
+                .header("X-Accel-Buffering", "no")
+                .body(telemetryService.subscribe());
+    }
+
+    /** Umbrales y parámetros que usa la UI para escalas, estados y simulador. */
+    @GetMapping("/config")
+    public SmartBinConfig config() {
+        return SmartBinConfig.from(properties);
+    }
+}
+
+============================================================
+ARCHIVO: src/main/java/com/ecobin/smartbin/model/Alert.java
+============================================================
+
+package com.ecobin.smartbin.model;
+
+public record Alert(String code, AlertLevel level, String message) {
+}
+
+============================================================
+ARCHIVO: src/main/java/com/ecobin/smartbin/model/AlertLevel.java
+============================================================
+
+package com.ecobin.smartbin.model;
+
+public enum AlertLevel {
+    INFO,
+    WARNING,
+    CRITICAL
+}
+
+============================================================
+ARCHIVO: src/main/java/com/ecobin/smartbin/model/FillStatus.java
+============================================================
+
+package com.ecobin.smartbin.model;
+
+public enum FillStatus {
+    DISPONIBLE,
+    MEDIO,
+    LLENO
+}
+
+============================================================
+ARCHIVO: src/main/java/com/ecobin/smartbin/model/OdorStatus.java
+============================================================
+
+package com.ecobin.smartbin.model;
+
+public enum OdorStatus {
+    FRESCO,
+    MODERADO,
+    ALERTA
+}
+
+============================================================
+ARCHIVO: src/main/java/com/ecobin/smartbin/model/ProximityStatus.java
+============================================================
+
+package com.ecobin.smartbin.model;
+
+public enum ProximityStatus {
+    LIBRE,
+    PRESENCIA
+}
+
+============================================================
+ARCHIVO: src/main/java/com/ecobin/smartbin/model/SmartBinConfig.java
+============================================================
+
+package com.ecobin.smartbin.model;
+
+/**
+ * Umbrales y parámetros públicos que la web usa para pintar escalas, estados y simulador.
+ */
+public record SmartBinConfig(
+        String apiVersion,
+        int historySize,
+        int offlineAfterSeconds,
+        double binDepthCm,
+        double proximityThresholdCm,
+        int fillMediumPercent,
+        int fillFullPercent,
+        int odorModerate,
+        int odorAlert,
+        int odorMax
+) {
+    public static SmartBinConfig from(SmartBinProperties props) {
+        return new SmartBinConfig(
+                "1.0",
+                props.historySize(),
+                props.offlineAfterSeconds(),
+                props.binDepthCm(),
+                props.proximityThresholdCm(),
+                props.fillMediumPercent(),
+                props.fillFullPercent(),
+                props.odorModerate(),
+                props.odorAlert(),
+                props.odorMax());
+    }
+}
+
+============================================================
+ARCHIVO: src/main/java/com/ecobin/smartbin/model/SmartBinProperties.java
+============================================================
+
+package com.ecobin.smartbin.model;
+
+import org.springframework.boot.context.properties.ConfigurationProperties;
+
+/**
+ * Reglas de negocio configurables del tacho. La UI las consume vía /api/smart-bin/config
+ * para que umbrales y simulador siempre coincidan con el backend.
+ */
+@ConfigurationProperties(prefix = "smartbin")
+public record SmartBinProperties(
+        int historySize,
+        int offlineAfterSeconds,
+        double binDepthCm,
+        double proximityThresholdCm,
+        int fillMediumPercent,
+        int fillFullPercent,
+        int odorModerate,
+        int odorAlert,
+        int odorMax
+) {
+}
+
+============================================================
+ARCHIVO: src/main/java/com/ecobin/smartbin/model/SmartBinSnapshot.java
+============================================================
+
+package com.ecobin.smartbin.model;
+
+import java.time.Instant;
+import java.util.List;
+
+/**
+ * Lectura enriquecida que se guarda en el historial y se difunde por SSE.
+ */
+public record SmartBinSnapshot(
+        String deviceId,
+        double proximityCm,
+        double proximityThresholdCm,
+        ProximityStatus proximityStatus,
+        boolean lidOpen,
+        double fillDistanceCm,
+        int fillPercentage,
+        FillStatus fillStatus,
+        int odorValue,
+        OdorStatus odorStatus,
+        boolean buzzerActive,
+        String buzzerReason,
+        String oledMessage,
+        List<Alert> alerts,
+        TelemetrySource source,
+        Instant receivedAt
+) {
+}
+
+============================================================
+ARCHIVO: src/main/java/com/ecobin/smartbin/model/TelemetryRequest.java
+============================================================
+
+package com.ecobin.smartbin.model;
+
+import jakarta.validation.constraints.DecimalMax;
+import jakarta.validation.constraints.DecimalMin;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
+import jakarta.validation.constraints.Size;
+
+/**
+ * Payload que envía el ESP32 (o el simulador web) a POST /api/smart-bin/telemetry.
+ *
+ * <p>Los campos derivados (estado de olores, estado del buzzer y mensaje OLED) nunca se
+ * confían al cliente: el backend los recalcula a partir de los valores crudos y de los
+ * umbrales configurados. {@code fillPercentage} es opcional; si falta se calcula a partir
+ * de {@code fillDistanceCm} y de la profundidad configurada del tacho.</p>
+ */
+public record TelemetryRequest(
+        @NotBlank(message = "deviceId es obligatorio")
+        @Size(max = 40, message = "deviceId admite como máximo 40 caracteres")
+        @Pattern(regexp = "^[A-Za-z0-9._:-]+$", message = "deviceId solo admite letras, números, punto, guion, guion bajo y dos puntos")
+        String deviceId,
+
+        @NotNull(message = "proximityCm es obligatorio")
+        @DecimalMin(value = "0.0", message = "proximityCm no puede ser negativo")
+        @DecimalMax(value = "400.0", message = "proximityCm supera el máximo del sensor (400 cm)")
+        Double proximityCm,
+
+        @NotNull(message = "fillDistanceCm es obligatorio")
+        @DecimalMin(value = "0.0", message = "fillDistanceCm no puede ser negativo")
+        @DecimalMax(value = "400.0", message = "fillDistanceCm supera el máximo del sensor (400 cm)")
+        Double fillDistanceCm,
+
+        @Min(value = 0, message = "fillPercentage debe estar entre 0 y 100")
+        @Max(value = 100, message = "fillPercentage debe estar entre 0 y 100")
+        Integer fillPercentage,
+
+        @NotNull(message = "odorValue es obligatorio")
+        @Min(value = 0, message = "odorValue debe estar entre 0 y 1023")
+        @Max(value = 1023, message = "odorValue debe estar entre 0 y 1023")
+        Integer odorValue,
+
+        /** Se acepta por compatibilidad, pero el backend deriva el estado desde odorValue. */
+        @Size(max = 20, message = "odorStatus admite como máximo 20 caracteres")
+        String odorStatus,
+
+        /**
+         * Estado real de la tapa movida por el servomotor. Si no se envía, el backend lo
+         * deriva de la proximidad (presencia = tapa abierta).
+         */
+        Boolean lidOpen,
+
+        @NotNull(message = "buzzerActive es obligatorio")
+        Boolean buzzerActive,
+
+        @Size(max = 64, message = "oledMessage admite como máximo 64 caracteres")
+        String oledMessage,
+
+        /** DEVICE (por defecto) o SIMULATOR. */
+        TelemetrySource source
+) {
+    public TelemetryRequest {
+        deviceId = deviceId == null ? null : deviceId.trim();
+        oledMessage = oledMessage == null ? null : oledMessage.trim();
+        if (source == null) {
+            source = TelemetrySource.DEVICE;
+        }
+    }
+}
+
+============================================================
+ARCHIVO: src/main/java/com/ecobin/smartbin/model/TelemetrySource.java
+============================================================
+
+package com.ecobin.smartbin.model;
+
+public enum TelemetrySource {
+    DEVICE,
+    SIMULATOR
+}
+
+============================================================
+ARCHIVO: src/main/java/com/ecobin/smartbin/service/TelemetryService.java
+============================================================
+
+package com.ecobin.smartbin.service;
+
+import java.io.IOException;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.MediaType;
+import org.springframework.stereotype.Service;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+
+import com.ecobin.smartbin.model.Alert;
+import com.ecobin.smartbin.model.AlertLevel;
+import com.ecobin.smartbin.model.FillStatus;
+import com.ecobin.smartbin.model.OdorStatus;
+import com.ecobin.smartbin.model.ProximityStatus;
+import com.ecobin.smartbin.model.SmartBinProperties;
+import com.ecobin.smartbin.model.SmartBinSnapshot;
+import com.ecobin.smartbin.model.TelemetryRequest;
+import com.ecobin.smartbin.model.TelemetrySource;
+
+import jakarta.annotation.PostConstruct;
+import jakarta.annotation.PreDestroy;
+
+/**
+ * Núcleo del monitor: calcula estados y alertas, conserva el historial reciente en memoria
+ * y difunde cada lectura a los clientes SSE conectados.
+ */
+@Service
+public class TelemetryService {
+
+    private static final Logger log = LoggerFactory.getLogger(TelemetryService.class);
+    private static final long HEARTBEAT_SECONDS = 10;
+
+    private final SmartBinProperties props;
+    private final Deque<SmartBinSnapshot> history = new ArrayDeque<>();
+    private final List<SseEmitter> emitters = new CopyOnWriteArrayList<>();
+    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "sse-heartbeat");
+        thread.setDaemon(true);
+        return thread;
+    });
+
+    private volatile SmartBinSnapshot latest;
+    private volatile boolean offlineNotified = false;
+
+    public TelemetryService(SmartBinProperties props) {
+        this.props = props;
+    }
+
+    @PostConstruct
+    void startHeartbeat() {
+        scheduler.scheduleAtFixedRate(this::heartbeat, HEARTBEAT_SECONDS, HEARTBEAT_SECONDS, TimeUnit.SECONDS);
+    }
+
+    @PreDestroy
+    void shutdown() {
+        scheduler.shutdownNow();
+        for (SseEmitter emitter : emitters) {
+            emitter.complete();
+        }
+        emitters.clear();
+    }
+
+    public SmartBinSnapshot ingest(TelemetryRequest request) {
+        Normalized normalized = normalize(request);
+
+        List<Alert> alerts = buildAlerts(normalized);
+        String buzzerReason = buildBuzzerReason(normalized);
+        String oledMessage = resolveOledMessage(request.oledMessage(), normalized);
+
+        SmartBinSnapshot snapshot = new SmartBinSnapshot(
+                request.deviceId(),
+                round1(request.proximityCm()),
+                props.proximityThresholdCm(),
+                normalized.proximityStatus(),
+                normalized.lidOpen(),
+                round1(request.fillDistanceCm()),
+                normalized.fillPercentage(),
+                normalized.fillStatus(),
+                request.odorValue(),
+                normalized.odorStatus(),
+                request.buzzerActive(),
+                buzzerReason,
+                oledMessage,
+                alerts,
+                request.source() == null ? TelemetrySource.DEVICE : request.source(),
+                Instant.now());
+
+        synchronized (history) {
+            history.addLast(snapshot);
+            while (history.size() > props.historySize()) {
+                history.removeFirst();
+            }
+        }
+
+        latest = snapshot;
+        offlineNotified = false;
+        log.info("Telemetría {} [{}]: llenado {}%, olor {} ({}), buzzer {}",
+                request.deviceId(), snapshot.source(), snapshot.fillPercentage(),
+                snapshot.odorValue(), snapshot.odorStatus(), snapshot.buzzerActive());
+        broadcast("telemetry", snapshot);
+        return snapshot;
+    }
+
+    public SmartBinSnapshot latest() {
+        return latest;
+    }
+
+    /**
+     * @return lecturas ordenadas de más antigua a más reciente.
+     */
+    public List<SmartBinSnapshot> history(int limit) {
+        synchronized (history) {
+            int size = history.size();
+            int skip = Math.max(0, size - limit);
+            List<SmartBinSnapshot> result = new ArrayList<>(Math.min(limit, size));
+            int index = 0;
+            for (SmartBinSnapshot snapshot : history) {
+                if (index++ >= skip) {
+                    result.add(snapshot);
+                }
+            }
+            return result;
+        }
+    }
+
+    public SseEmitter subscribe() {
+        SseEmitter emitter = new SseEmitter(0L);
+        emitter.onCompletion(() -> emitters.remove(emitter));
+        emitter.onTimeout(() -> {
+            emitters.remove(emitter);
+            emitter.complete();
+        });
+        emitter.onError(error -> emitters.remove(emitter));
+        emitters.add(emitter);
+
+        try {
+            send(emitter, SseEmitter.event()
+                    .name("connected")
+                    .data(Map.of("serverTime", Instant.now().toString()), MediaType.APPLICATION_JSON));
+            SmartBinSnapshot last = latest;
+            if (last != null) {
+                send(emitter, SseEmitter.event().name("telemetry").data(last, MediaType.APPLICATION_JSON));
+            }
+        } catch (IOException | IllegalStateException ex) {
+            emitters.remove(emitter);
+            emitter.completeWithError(ex);
+        }
+        log.debug("Cliente SSE conectado. Total: {}", emitters.size());
+        return emitter;
+    }
+
+    private void heartbeat() {
+        for (SseEmitter emitter : emitters) {
+            try {
+                send(emitter, SseEmitter.event().comment("keep-alive"));
+            } catch (IOException | IllegalStateException ex) {
+                emitters.remove(emitter);
+                emitter.completeWithError(ex);
+            }
+        }
+        SmartBinSnapshot last = latest;
+        if (last != null && !offlineNotified) {
+            long ageSeconds = Duration.between(last.receivedAt(), Instant.now()).getSeconds();
+            if (ageSeconds > props.offlineAfterSeconds()) {
+                offlineNotified = true;
+                broadcast("offline", last);
+                log.info("Dispositivo {} sin telemetría desde hace {} s", last.deviceId(), ageSeconds);
+            }
+        }
+    }
+
+    private void broadcast(String eventName, SmartBinSnapshot payload) {
+        for (SseEmitter emitter : emitters) {
+            try {
+                send(emitter, SseEmitter.event().name(eventName).data(payload, MediaType.APPLICATION_JSON));
+            } catch (IOException | IllegalStateException ex) {
+                emitters.remove(emitter);
+                emitter.completeWithError(ex);
+            }
+        }
+    }
+
+    /** SseEmitter no es thread-safe: el heartbeat y los POST pueden escribir en paralelo. */
+    private void send(SseEmitter emitter, SseEmitter.SseEventBuilder event) throws IOException {
+        synchronized (emitter) {
+            emitter.send(event);
+        }
+    }
+
+    private Normalized normalize(TelemetryRequest request) {
+        int fillPercentage = request.fillPercentage() != null
+                ? clamp(request.fillPercentage(), 0, 100)
+                : percentageFromDistance(request.fillDistanceCm());
+
+        FillStatus fillStatus = fillPercentage >= props.fillFullPercent() ? FillStatus.LLENO
+                : fillPercentage >= props.fillMediumPercent() ? FillStatus.MEDIO
+                : FillStatus.DISPONIBLE;
+
+        OdorStatus odorStatus = request.odorValue() >= props.odorAlert() ? OdorStatus.ALERTA
+                : request.odorValue() >= props.odorModerate() ? OdorStatus.MODERADO
+                : OdorStatus.FRESCO;
+
+        ProximityStatus proximityStatus = request.proximityCm() > 0
+                && request.proximityCm() <= props.proximityThresholdCm()
+                ? ProximityStatus.PRESENCIA
+                : ProximityStatus.LIBRE;
+
+        boolean lidOpen = request.lidOpen() != null
+                ? request.lidOpen()
+                : proximityStatus == ProximityStatus.PRESENCIA;
+
+        return new Normalized(fillPercentage, fillStatus, odorStatus, proximityStatus, lidOpen,
+                request.odorValue(), request.buzzerActive(), request.proximityCm());
+    }
+
+    private int percentageFromDistance(double distanceCm) {
+        if (props.binDepthCm() <= 0) {
+            return 0;
+        }
+        double percentage = (props.binDepthCm() - distanceCm) / props.binDepthCm() * 100.0;
+        return clamp((int) Math.round(percentage), 0, 100);
+    }
+
+    private List<Alert> buildAlerts(Normalized n) {
+        List<Alert> alerts = new ArrayList<>();
+
+        if (n.fillStatus() == FillStatus.LLENO) {
+            alerts.add(new Alert("BIN_FULL", AlertLevel.CRITICAL,
+                    "Tacho lleno al " + n.fillPercentage() + "% (umbral " + props.fillFullPercent()
+                            + "%). Programar recolección."));
+        } else if (n.fillStatus() == FillStatus.MEDIO) {
+            alerts.add(new Alert("BIN_MEDIUM", AlertLevel.INFO,
+                    "Llenado al " + n.fillPercentage() + "%. Próximo retiro recomendado."));
+        }
+
+        if (n.odorStatus() == OdorStatus.ALERTA) {
+            alerts.add(new Alert("ODOR_ALERT", AlertLevel.CRITICAL,
+                    "Mal olor detectado (índice " + n.odorValue() + "/" + props.odorMax()
+                            + "). Ventilar y programar limpieza."));
+        } else if (n.odorStatus() == OdorStatus.MODERADO) {
+            alerts.add(new Alert("ODOR_MODERATE", AlertLevel.WARNING,
+                    "Calidad de aire moderada (índice " + n.odorValue() + "/" + props.odorMax() + ")."));
+        }
+
+        boolean needsBuzzer = n.fillStatus() == FillStatus.LLENO || n.odorStatus() == OdorStatus.ALERTA;
+        if (needsBuzzer && !n.buzzerActive()) {
+            alerts.add(new Alert("BUZZER_OFF", AlertLevel.WARNING,
+                    "El zumbador está apagado con una alerta activa."));
+        } else if (!needsBuzzer && n.buzzerActive()) {
+            alerts.add(new Alert("BUZZER_MANUAL", AlertLevel.INFO,
+                    "Zumbador activo de forma manual (sin alerta de umbral)."));
+        }
+
+        if (n.lidOpen()) {
+            String detail = n.proximityStatus() == ProximityStatus.PRESENCIA
+                    ? ": presencia a " + round1(n.proximityCm()) + " cm."
+                    : " (sin presencia cerca).";
+            alerts.add(new Alert("LID_OPEN", AlertLevel.INFO,
+                    "Tapa abierta por servomotor" + detail));
+        } else if (n.proximityStatus() == ProximityStatus.PRESENCIA) {
+            alerts.add(new Alert("LID_CLOSED", AlertLevel.WARNING,
+                    "Presencia detectada a " + round1(n.proximityCm())
+                            + " cm pero la tapa sigue cerrada. Revisa el servomotor."));
+        }
+
+        return List.copyOf(alerts);
+    }
+
+    private String buildBuzzerReason(Normalized n) {
+        if (!n.buzzerActive()) {
+            return null;
+        }
+        boolean full = n.fillStatus() == FillStatus.LLENO;
+        boolean odor = n.odorStatus() == OdorStatus.ALERTA;
+        if (full && odor) {
+            return "TACHO LLENO + MAL OLOR";
+        }
+        if (full) {
+            return "TACHO LLENO";
+        }
+        if (odor) {
+            return "MAL OLOR";
+        }
+        return "ACTIVACIÓN MANUAL";
+    }
+
+    private String resolveOledMessage(String provided, Normalized n) {
+        if (provided != null && !provided.isBlank()) {
+            return provided.trim();
+        }
+        if (n.fillStatus() == FillStatus.LLENO) {
+            return "TACHO LLENO " + n.fillPercentage() + "%";
+        }
+        if (n.odorStatus() == OdorStatus.ALERTA) {
+            return "ALERTA MAL OLOR";
+        }
+        if (n.fillStatus() == FillStatus.MEDIO) {
+            return "NIVEL MEDIO " + n.fillPercentage() + "%";
+        }
+        return "TODO EN ORDEN " + n.fillPercentage() + "%";
+    }
+
+    private static double round1(double value) {
+        return Math.round(value * 10.0) / 10.0;
+    }
+
+    private static int clamp(int value, int min, int max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private record Normalized(
+            int fillPercentage,
+            FillStatus fillStatus,
+            OdorStatus odorStatus,
+            ProximityStatus proximityStatus,
+            boolean lidOpen,
+            int odorValue,
+            boolean buzzerActive,
+            double proximityCm
+    ) {
+    }
+}
+
+============================================================
+ARCHIVO: src/main/java/com/ecobin/smartbin/web/PageRouteFilter.java
+============================================================
+
+package com.ecobin.smartbin.web;
+
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.stereotype.Component;
+import org.springframework.web.filter.OncePerRequestFilter;
+
+import java.io.IOException;
+import java.util.Set;
+
+/** Sirve la landing en una URL por apartado; el frontend muestra solo la sección correspondiente. */
+@Component
+public class PageRouteFilter extends OncePerRequestFilter {
+
+    private static final Set<String> PAGES = Set.of(
+            "/proyecto", "/equipo", "/componentes", "/problematica", "/solucion",
+            "/objetivos", "/metodologia", "/presupuesto", "/impacto",
+            "/conclusiones", "/conexiones", "/monitor", "/contacto");
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
+            throws ServletException, IOException {
+        String path = request.getServletPath();
+        while (path.length() > 1 && path.endsWith("/")) {
+            path = path.substring(0, path.length() - 1);
+        }
+        if ("GET".equals(request.getMethod()) && PAGES.contains(path)) {
+            request.getRequestDispatcher("/index.html").forward(request, response);
+            return;
+        }
+        chain.doFilter(request, response);
+    }
+}
